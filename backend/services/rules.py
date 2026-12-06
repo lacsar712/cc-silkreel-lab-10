@@ -18,7 +18,7 @@ def rule_cocoons_entry(row: dict[str, Any] | None = None) -> dict[str, Any]:
         "table": 'cocoon_intake',
         "status": status,
         "default_status": '草稿',
-        "hint": f"{title}当前态={{status}}；主链={{CHAIN}}",
+        "hint": f"鲜茧点收当前态={status}；主链={CHAIN}",
     }
 
 def rule_cocoons_blockers(row: dict[str, Any] | None = None) -> list[str]:
@@ -42,7 +42,7 @@ def rule_cooks_entry(row: dict[str, Any] | None = None) -> dict[str, Any]:
         "table": 'cook_batch',
         "status": status,
         "default_status": '试煮',
-        "hint": f"{title}当前态={{status}}；主链={{CHAIN}}",
+        "hint": f"煮茧锅次当前态={status}；主链={CHAIN}",
     }
 
 def rule_cooks_blockers(row: dict[str, Any] | None = None) -> list[str]:
@@ -66,7 +66,7 @@ def rule_brushings_entry(row: dict[str, Any] | None = None) -> dict[str, Any]:
         "table": 'brushing_desk',
         "status": status,
         "default_status": '待索',
-        "hint": f"{title}当前态={{status}}；主链={{CHAIN}}",
+        "hint": f"索绪台当前态={status}；主链={CHAIN}",
     }
 
 def rule_brushings_blockers(row: dict[str, Any] | None = None) -> list[str]:
@@ -90,7 +90,7 @@ def rule_deniers_entry(row: dict[str, Any] | None = None) -> dict[str, Any]:
         "table": 'denier_test',
         "status": status,
         "default_status": '未检',
-        "hint": f"{title}当前态={{status}}；主链={{CHAIN}}",
+        "hint": f"纤度检定当前态={status}；主链={CHAIN}",
     }
 
 def rule_deniers_blockers(row: dict[str, Any] | None = None) -> list[str]:
@@ -114,7 +114,7 @@ def rule_drops_entry(row: dict[str, Any] | None = None) -> dict[str, Any]:
         "table": 'drop_end',
         "status": status,
         "default_status": '未清',
-        "hint": f"{title}当前态={{status}}；主链={{CHAIN}}",
+        "hint": f"切断落绪当前态={status}；主链={CHAIN}",
     }
 
 def rule_drops_blockers(row: dict[str, Any] | None = None) -> list[str]:
@@ -138,7 +138,7 @@ def rule_splices_entry(row: dict[str, Any] | None = None) -> dict[str, Any]:
         "table": 'splice_desk',
         "status": status,
         "default_status": '待捻',
-        "hint": f"{title}当前态={{status}}；主链={{CHAIN}}",
+        "hint": f"捻接台当前态={status}；主链={CHAIN}",
     }
 
 def rule_splices_blockers(row: dict[str, Any] | None = None) -> list[str]:
@@ -162,7 +162,7 @@ def rule_reels_entry(row: dict[str, Any] | None = None) -> dict[str, Any]:
         "table": 'small_reel',
         "status": status,
         "default_status": '待成',
-        "hint": f"{title}当前态={{status}}；主链={{CHAIN}}",
+        "hint": f"小籰成绞当前态={status}；主链={CHAIN}",
     }
 
 def rule_reels_blockers(row: dict[str, Any] | None = None) -> list[str]:
@@ -186,7 +186,7 @@ def rule_tags_entry(row: dict[str, Any] | None = None) -> dict[str, Any]:
         "table": 'qc_tag',
         "status": status,
         "default_status": '草稿',
-        "hint": f"{title}当前态={{status}}；主链={{CHAIN}}",
+        "hint": f"公检标签当前态={status}；主链={CHAIN}",
     }
 
 def rule_tags_blockers(row: dict[str, Any] | None = None) -> list[str]:
@@ -217,5 +217,93 @@ def rules_bundle() -> dict[str, Any]:
         "chain": CHAIN,
         "forbid": FORBID,
         "entries": all_rule_entries(),
+        "target_snapshot": "目标纤度快照按 brush_no 记账，须与 brushing_desk 正式目标版本一致",
     }
+
+
+# ---- 目标纤度版本规则（快照版本账） ----
+
+TARGET_SNAPSHOT_TABLE = "target_snapshot"
+
+
+def snapshot_version(brush_no: str) -> int:
+    """快照账口径：按 brush_no 读快照版本。无快照时回落到正式目标版本。"""
+    from db import connect
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT target_version FROM target_snapshot WHERE brush_no=?",
+            (str(brush_no),),
+        ).fetchone()
+    if row:
+        return int(row["target_version"])
+    from services.policy import official_target_version
+    return official_target_version(brush_no)
+
+
+def snapshot_target(brush_no: str) -> dict[str, Any] | None:
+    from db import connect
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM target_snapshot WHERE brush_no=?",
+            (str(brush_no),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def record_snapshot(brush_no: str, row_id: int, target_denier: float, target_version: int, updated_at: str) -> None:
+    """升正时同步快照账（跨表双写，与 brushing_desk 同事务语义）。"""
+    from db import connect
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO target_snapshot(brush_no, row_id, target_denier, target_version, updated_at) "
+            "VALUES (?,?,?,?,?) "
+            "ON CONFLICT(brush_no) DO UPDATE SET row_id=excluded.row_id, "
+            "target_denier=excluded.target_denier, target_version=excluded.target_version, "
+            "updated_at=excluded.updated_at",
+            (str(brush_no), int(row_id), float(target_denier), int(target_version), updated_at),
+        )
+        conn.commit()
+
+
+def govern_target_write(item_id: int, submitted_version, current_version) -> dict[str, Any]:
+    """规则层独立门闩：旧版/无版一律不允许，返回是否放行与拒因。"""
+    from services.policy import target_version_matches
+    if submitted_version is None or submitted_version == "":
+        return {"allowed": False, "reason": "目标纤度写入必须携带版本号（version），禁止无版本直写"}
+    if not target_version_matches(submitted_version, current_version):
+        return {
+            "allowed": False,
+            "reason": f"版本冲突：提交版本 {submitted_version}，现行版本 {current_version}，正式目标拒绝改写",
+        }
+    return {"allowed": True, "reason": ""}
+
+
+def reconcile_targets() -> dict[str, Any]:
+    """版本与快照账实对账：brushing_desk 正式目标 vs target_snapshot，跨表双写一致性。"""
+    from db import connect
+    with connect() as conn:
+        official = conn.execute(
+            "SELECT brush_no, id, target_denier, target_version FROM brushing_desk "
+            "WHERE brush_no IN (SELECT brush_no FROM brushing_desk GROUP BY brush_no) "
+            "ORDER BY id ASC"
+        ).fetchall()
+        snaps = {r["brush_no"]: dict(r) for r in conn.execute("SELECT * FROM target_snapshot").fetchall()}
+    # 每个 brush_no 取最新正式目标
+    latest: dict[str, dict[str, Any]] = {}
+    for r in official:
+        latest[str(r["brush_no"])] = dict(r)
+    mismatches = []
+    for brush_no, off in latest.items():
+        snap = snaps.get(brush_no)
+        if snap is None:
+            continue
+        if int(snap["target_version"]) != int(off["target_version"]) or abs(float(snap["target_denier"]) - float(off["target_denier"])) > 1e-9:
+            mismatches.append({
+                "brush_no": brush_no,
+                "official_version": int(off["target_version"]),
+                "snapshot_version": int(snap["target_version"]),
+                "official_target": float(off["target_denier"]),
+                "snapshot_target": float(snap["target_denier"]),
+            })
+    return {"ok": not mismatches, "checked": len(latest), "mismatches": mismatches}
 

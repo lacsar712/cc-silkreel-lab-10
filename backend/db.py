@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS brushing_desk(
   brush_no TEXT NOT NULL,
   cook_no TEXT NOT NULL,
   ends_n REAL NOT NULL,
+  target_denier REAL NOT NULL DEFAULT 0,
+  target_version INTEGER NOT NULL DEFAULT 1,
+  last_conflict_reason TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
   note TEXT,
   actor TEXT,
@@ -97,6 +100,31 @@ CREATE TABLE IF NOT EXISTS qc_tag(
   created_at TEXT,
   updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS target_conflict_ledger(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  table_name TEXT NOT NULL,
+  row_id INTEGER NOT NULL,
+  brush_no TEXT NOT NULL,
+  route TEXT NOT NULL,
+  submitted_target REAL,
+  submitted_version INTEGER,
+  current_target REAL,
+  current_version INTEGER,
+  shadow_official_target REAL,
+  shadow_intended_target REAL,
+  shadow_intended_version INTEGER,
+  reason TEXT,
+  actor TEXT,
+  created_at TEXT,
+  resolved_version INTEGER
+);
+CREATE TABLE IF NOT EXISTS target_snapshot(
+  brush_no TEXT PRIMARY KEY,
+  row_id INTEGER NOT NULL,
+  target_denier REAL NOT NULL,
+  target_version INTEGER NOT NULL,
+  updated_at TEXT
+);
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT UNIQUE NOT NULL,
@@ -116,15 +144,31 @@ def now_iso() -> str:
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
     return conn
 
 
 def ensure_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """幂等迁移：给已存在的旧库补齐目标纤度版本列（旧行默认版本 1、目标为当前值）。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(brushing_desk)").fetchall()}
+    if "target_denier" not in cols:
+        conn.execute("ALTER TABLE brushing_desk ADD COLUMN target_denier REAL NOT NULL DEFAULT 0")
+    if "target_version" not in cols:
+        conn.execute("ALTER TABLE brushing_desk ADD COLUMN target_version INTEGER NOT NULL DEFAULT 1")
+    if "last_conflict_reason" not in cols:
+        conn.execute("ALTER TABLE brushing_desk ADD COLUMN last_conflict_reason TEXT NOT NULL DEFAULT ''")
+    ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(target_conflict_ledger)").fetchall()}
+    if "resolved_version" not in ledger_cols:
+        conn.execute("ALTER TABLE target_conflict_ledger ADD COLUMN resolved_version INTEGER")
 
 
 def audit(table: str, row_id: int, action: str, detail: str, actor: str) -> None:
@@ -133,4 +177,3 @@ def audit(table: str, row_id: int, action: str, detail: str, actor: str) -> None
             "INSERT INTO audit_log(table_name, row_id, action, detail, actor, created_at) VALUES (?,?,?,?,?,?)",
             (table, row_id, action, detail, actor, now_iso()),
         )
-        conn.commit()

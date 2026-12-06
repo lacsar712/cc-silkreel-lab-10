@@ -99,7 +99,95 @@ def page_bundle() -> dict[str, Any]:
         "summary": summarize(),
         "note": "纤度检定写口只服务本工序；下游可读须走 reel_gate 联读。",
         "key_field": "denier_no",
+        "target_board": target_board(),
     }
+
+
+# ---- 纤度页读现行集合：正式目标为「现行绿」，影子目标仅作旁路痕迹，不得冒充现行 ----
+
+
+def _official_row(conn, brush_no: str):
+    return conn.execute(
+        "SELECT * FROM brushing_desk WHERE brush_no=? ORDER BY id DESC LIMIT 1",
+        (str(brush_no),),
+    ).fetchone()
+
+
+def target_view(item_id: int) -> dict[str, Any]:
+    """按索绪台行 id 读纤度页视图：现行集合只含正式目标；影子单列且标「影子」。"""
+    from db import connect
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM brushing_desk WHERE id=?", (int(item_id),),
+        ).fetchone()
+        if not row:
+            raise ValueError("记录不存在")
+        shadows = conn.execute(
+            "SELECT * FROM target_conflict_ledger WHERE table_name='brushing_desk' AND row_id=? "
+            "AND route='乙' ORDER BY id DESC",
+            (int(item_id),),
+        ).fetchall()
+    official = dict(row)
+    current_targets = [{
+        "kind": "正式",
+        "id": int(official["id"]),
+        "brush_no": official["brush_no"],
+        "target_denier": float(official["target_denier"]),
+        "target_version": int(official["target_version"]),
+    }]
+    shadow_list = []
+    for s in shadows:
+        resolved = s["resolved_version"]
+        shadow_list.append({
+            "kind": "影子",
+            "status": "已覆盖升正" if resolved is not None else "悬置",
+            "route": s["route"],
+            "shadow_official_target": float(s["shadow_official_target"]),
+            "shadow_intended_target": float(s["shadow_intended_target"]),
+            "shadow_intended_version": int(s["shadow_intended_version"]),
+            "official_version": int(s["current_version"]),
+            "resolved_version": (int(resolved) if resolved is not None else None),
+            "reason": s["reason"],
+        })
+    return {
+        "id": int(official["id"]),
+        "brush_no": official["brush_no"],
+        "official_target": float(official["target_denier"]),
+        "official_version": int(official["target_version"]),
+        "current_targets": current_targets,
+        "shadows": shadow_list,
+        "read_from": "现行集合（正式目标）",
+    }
+
+
+def list_target_views(limit: int = 200) -> list[dict[str, Any]]:
+    rows = list_items(limit)
+    return [target_view(int(r["id"])) for r in rows]
+
+
+def target_board() -> list[dict[str, Any]]:
+    """纤度页形态面：每行正式目标 + 影子计数，正式永远是现行绿。"""
+    with connect() as conn:
+        rows = conn.execute("SELECT * FROM brushing_desk ORDER BY id DESC LIMIT 200").fetchall()
+        shadow_counts = {
+            int(r["row_id"]): int(r["c"])
+            for r in conn.execute(
+                "SELECT row_id, COUNT(*) AS c FROM target_conflict_ledger "
+                "WHERE route='乙' GROUP BY row_id"
+            ).fetchall()
+        }
+    out = []
+    for r in rows:
+        out.append({
+            "id": int(r["id"]),
+            "brush_no": r["brush_no"],
+            "target_denier": float(r["target_denier"]),
+            "target_version": int(r["target_version"]),
+            "kind": "正式",
+            "shadow_count": shadow_counts.get(int(r["id"]), 0),
+            "last_conflict_reason": r["last_conflict_reason"] or "",
+        })
+    return out
 
 
 def silkreel_check_01() -> str:

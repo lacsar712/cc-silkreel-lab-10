@@ -70,7 +70,12 @@ window.SR = {
       body: JSON.stringify(body || {})
     });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+    if (!r.ok) {
+      const err = new Error(data.error || data.reason || ("HTTP " + r.status));
+      err.status = r.status;
+      err.payload = data;
+      throw err;
+    }
     return data;
   },
   async api(method, url, body) {
@@ -92,6 +97,15 @@ window.SR = {
     bar.classList.remove("hidden");
     bar.classList.toggle("err", !!err);
     bar.textContent = String(msg && msg.message ? msg.message : msg);
+  },
+  renderConflict(el, conflict) {
+    if (!el) return;
+    if (!conflict) { el.innerHTML = ""; return; }
+    const reason = conflict.reason || conflict.error || "";
+    el.innerHTML = `<span class="chip warn">版本冲突${conflict.route ? " · " + conflict.route + "路径" : ""}</span>` +
+      `<span class="muted"> 提交 v${conflict.submitted_version} / 现行 v${conflict.current_version}</span>` +
+      `<div class="mono" style="margin-top:6px">拒因：${reason}</div>` +
+      `<div class="muted" style="margin-top:4px">正式目标零改：${conflict.official_target} @ v${conflict.official_version}</div>`;
   }
 };
 SR.wireChrome();

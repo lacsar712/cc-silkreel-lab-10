@@ -175,4 +175,87 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
                 return json_bytes({"error": str(e)}, 400) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
 
+        # 目标纤度乐观锁写口（仅索绪台）
+        if modname == "brushings_svc" and path.startswith(base + "/") and path.endswith("/target") and method == "POST":
+            try:
+                u = require_write(req)
+            except PermissionError as e:
+                return json_bytes({"error": str(e)}, 403) + (None, None, None)
+            parts = path.strip("/").split("/")
+            try:
+                item_id = int(parts[2])
+            except Exception:
+                return json_bytes({"error": "bad id"}, 400) + (None, None, None)
+            svc = import_module(f"services.{modname}")
+            b = body or {}
+            try:
+                res = svc.update_target(
+                    item_id,
+                    b.get("target_denier"),
+                    version=b.get("version"),
+                    actor=u["username"],
+                    route=str(b.get("route") or "甲"),
+                    promote_shadow=bool(b.get("promote_shadow")),
+                )
+            except ValueError as e:
+                return json_bytes({"error": str(e), "forbidden": "无版本直写" if "版本" in str(e) else None}, 400) + (None, None, None)
+            if not res.get("ok") and res.get("conflict"):
+                return json_bytes(res, 409) + (None, None, None)
+            return json_bytes({"item": res}) + (None, None, None)
+
+        if modname == "brushings_svc":
+            base = "/api/brushings"
+            # 目标冲突痕迹 / 复核附页（只读）
+            if method == "GET" and path.startswith(base + "/"):
+                parts = path.strip("/").split("/")
+                item_id = None
+                if len(parts) >= 4:
+                    try:
+                        item_id = int(parts[2])
+                    except Exception:
+                        item_id = None
+                if len(parts) == 4 and parts[3] == "conflicts" and item_id is not None:
+                    try:
+                        require_login(req)
+                    except PermissionError:
+                        return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+                    svc = import_module(f"services.{modname}")
+                    return json_bytes({"conflicts": svc.list_conflicts(item_id)}) + (None, None, None)
+                if len(parts) == 4 and parts[3] == "target-review" and item_id is not None:
+                    try:
+                        require_login(req)
+                    except PermissionError:
+                        return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+                    svc = import_module(f"services.{modname}")
+                    try:
+                        return json_bytes(svc.review(item_id)) + (None, None, None)
+                    except ValueError as e:
+                        return json_bytes({"error": str(e)}, 404) + (None, None, None)
+
+        if modname == "deniers_svc":
+            base = "/api/deniers"
+            if method == "GET" and path.startswith(base + "/") and path.endswith("/target-view"):
+                try:
+                    require_login(req)
+                except PermissionError:
+                    return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+                parts = path.strip("/").split("/")
+                try:
+                    item_id = int(parts[2])
+                except Exception:
+                    return json_bytes({"error": "bad id"}, 400) + (None, None, None)
+                svc = import_module(f"services.{modname}")
+                try:
+                    return json_bytes(svc.target_view(item_id)) + (None, None, None)
+                except ValueError as e:
+                    return json_bytes({"error": str(e)}, 404) + (None, None, None)
+
+        if method == "GET" and path == "/api/target/reconcile":
+            try:
+                require_login(req)
+            except PermissionError:
+                return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+            from services.rules import reconcile_targets
+            return json_bytes(reconcile_targets()) + (None, None, None)
+
     return 404, b"not found", "text/plain", None, None, None

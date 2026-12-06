@@ -33,10 +33,18 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
     data["ends_n"] = float(data["ends_n"])
+    # 目标纤度自建档即为版本 1；建档不涉及旧版回写，但目标值须有据。
+    target_denier = data.get("target_denier")
+    if target_denier in (None, ""):
+        target_denier = 0.0
+    data["target_denier"] = float(target_denier)
+    data["target_version"] = 1
+    data["last_conflict_reason"] = ""
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or data.get("actor") or "system"
-    cols = ['brush_no', 'cook_no', 'ends_n', 'status', 'note', 'actor', 'created_at', 'updated_at']
+    cols = ['brush_no', 'cook_no', 'ends_n', 'target_denier', 'target_version',
+            'last_conflict_reason', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(c) for c in cols]
     ph = ", ".join("?" for _ in cols)
     with connect() as conn:
@@ -74,6 +82,257 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     return item
 
 
+# ---- 目标纤度版本乐观锁 ----
+
+
+def _write_conflict(
+    conn,
+    item: dict[str, Any],
+    route: str,
+    submitted_target: float,
+    submitted_version: int,
+    reason: str,
+    actor: str,
+    *,
+    shadow_intended: float | None = None,
+    shadow_intended_version: int | None = None,
+) -> int:
+    """旁路账册：冲突意图双写两轨影子目标（正式轨=当前正式目标，影子轨=本次意图）。
+
+    甲路径整笔拒写：不写影子意图（shadow_* 记 NULL），只留拒因与两版本。
+    乙路径：影子轨写本次意图（shadow_intended_target/version）。
+    """
+    is_route_b = route == "乙"
+    cur = conn.execute(
+        "INSERT INTO target_conflict_ledger("
+        "table_name, row_id, brush_no, route, submitted_target, submitted_version, "
+        "current_target, current_version, shadow_official_target, shadow_intended_target, "
+        "shadow_intended_version, reason, actor, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            "brushing_desk",
+            int(item["id"]),
+            str(item["brush_no"]),
+            route,
+            float(submitted_target),
+            int(submitted_version),
+            float(item["target_denier"]),
+            int(item["target_version"]),
+            float(item["target_denier"]),
+            float(submitted_target) if (is_route_b and shadow_intended is None) else (float(shadow_intended) if is_route_b else None),
+            int(submitted_version) if (is_route_b and shadow_intended_version is None) else (int(shadow_intended_version) if is_route_b else None),
+            reason,
+            actor,
+            now_iso(),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def update_target(
+    item_id: int,
+    target_denier,
+    *,
+    version=None,
+    actor: str = "system",
+    route: str = "甲",
+    promote_shadow: bool = False,
+) -> dict[str, Any]:
+    """改目标纤度（乐观锁）。
+
+    - 必须携带 version；无版本一律 ValueError（禁止无版本直写）。
+    - 版本不匹配：正式目标零改；甲路径整笔拒写；乙路径把冲突意图写入旁路账册
+      （双写两轨影子目标），正式零改。冲突进可查痕迹。
+    - 版本匹配：原子升正 + 同步快照账；乙路径新版本覆盖时清除影子、改读现行集合。
+    """
+    from services.policy import _as_version, validate_target_write
+
+    if target_denier in (None, ""):
+        raise ValueError("目标纤度不能为空")
+    submitted_target = float(target_denier)
+    route = str(route or "甲")
+    if route not in ("甲", "乙"):
+        raise ValueError("未知路径")
+
+    old = get_item(item_id)
+    if not old:
+        raise ValueError("记录不存在")
+    current_version = int(old["target_version"])
+
+    # 门闩 1：无版本/非法版本直接拒（抛错），不落冲突账（这是直写违规，不是版本冲突）。
+    submitted_version = _as_version(version)
+    # 门闩 2：policy 层独立校验（无版本直写/版本冲突）。
+    try:
+        validate_target_write({"target_denier": submitted_target, "version": version}, current_version)
+        allowed = True
+    except ValueError:
+        allowed = False
+    if not allowed:
+        # 版本冲突：正式目标零改，落旁路账册（双写两轨影子），拒因含版本与路径。
+        reason = (
+            f"版本冲突[{route}路径]：提交版本 {submitted_version}，"
+            f"现行版本 {current_version}；正式目标零改"
+        )
+        with connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ledger_id = _write_conflict(
+                conn, old, route, submitted_target, submitted_version, reason, actor,
+                shadow_intended=submitted_target,
+                shadow_intended_version=submitted_version,
+            )
+            conn.execute(
+                "UPDATE brushing_desk SET last_conflict_reason=?, updated_at=? WHERE id=?",
+                (reason, now_iso(), item_id),
+            )
+            conn.execute("COMMIT")
+        audit("brushing_desk", item_id, "target_conflict", reason, actor)
+        return {
+            "ok": False,
+            "conflict": True,
+            "route": route,
+            "shadow": route == "乙",
+            "reason": reason,
+            "ledger_id": ledger_id,
+            "submitted_version": submitted_version,
+            "current_version": current_version,
+            "official_target": float(old["target_denier"]),
+            "official_version": current_version,
+        }
+
+    # 版本匹配：正式目标与快照账跨表双写，同事务原子升正（WHERE target_version=? 防并发双写）。
+    new_version = current_version + 1
+    stamp = now_iso()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "UPDATE brushing_desk SET target_denier=?, target_version=?, last_conflict_reason='', updated_at=? "
+            "WHERE id=? AND target_version=?",
+            (submitted_target, new_version, stamp, item_id, current_version),
+        )
+        if cur.rowcount == 1:
+            # 同事务内同步快照账（跨表双写两轨：正式轨 + 快照轨版本同口径）。
+            conn.execute(
+                "INSERT INTO target_snapshot(brush_no, row_id, target_denier, target_version, updated_at) "
+                "VALUES (?,?,?,?,?) "
+                "ON CONFLICT(brush_no) DO UPDATE SET row_id=excluded.row_id, "
+                "target_denier=excluded.target_denier, target_version=excluded.target_version, "
+                "updated_at=excluded.updated_at",
+                (str(old["brush_no"]), int(item_id), float(submitted_target), int(new_version), stamp),
+            )
+            # 乙路径新版本覆盖升正：把尚悬的影子意图结清，此后改读现行集合。
+            conn.execute(
+                "UPDATE target_conflict_ledger SET resolved_version=? "
+                "WHERE table_name='brushing_desk' AND row_id=? AND route='乙' AND resolved_version IS NULL",
+                (int(new_version), int(item_id)),
+            )
+            conn.execute("COMMIT")
+        else:
+            # 并发抢写：有人已先升正，本笔按旧版拒 —— 正式目标零改。
+            latest = conn.execute("SELECT * FROM brushing_desk WHERE id=?", (int(item_id),)).fetchone()
+            latest_d = dict(latest) if latest else old
+            reason = (
+                f"版本冲突[{route}路径]：提交版本 {submitted_version} 已被并发升正，"
+                f"现行版本 {latest_d.get('target_version')}；正式目标零改"
+            )
+            ledger_id = _write_conflict(
+                conn, latest_d, route, submitted_target, submitted_version, reason, actor,
+                shadow_intended=submitted_target,
+                shadow_intended_version=submitted_version,
+            )
+            conn.execute(
+                "UPDATE brushing_desk SET last_conflict_reason=?, updated_at=? WHERE id=?",
+                (reason, now_iso(), item_id),
+            )
+            conn.execute("COMMIT")
+            audit("brushing_desk", item_id, "target_conflict", reason, actor)
+            return {
+                "ok": False,
+                "conflict": True,
+                "route": route,
+                "shadow": route == "乙",
+                "reason": reason,
+                "ledger_id": ledger_id,
+                "submitted_version": submitted_version,
+                "current_version": int(latest_d.get("target_version") or current_version),
+                "official_target": float(latest_d.get("target_denier") or old["target_denier"]),
+                "official_version": int(latest_d.get("target_version") or current_version),
+            }
+    audit("brushing_desk", item_id, "target", f"目标纤度升正 v{current_version}->v{new_version}", actor)
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    item = dict(item)
+    item["ok"] = True
+    item["promoted_from_shadow"] = bool(promote_shadow and route == "乙")
+    return item
+
+
+def list_conflicts(item_id: int) -> list[dict[str, Any]]:
+    """可查痕迹：某行目标的全部版本冲突记录（含乙路径影子双轨）。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM target_conflict_ledger WHERE table_name='brushing_desk' AND row_id=? "
+            "ORDER BY id DESC",
+            (int(item_id),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def review(item_id: int) -> dict[str, Any]:
+    """复核附页：版本痕（升正/拒绝）+ 冲突拒因，供复核查阅。
+
+    拒绝事件以旁路账册为准（每笔冲突一条），附审计升正痕，避免双重计数。
+    """
+    from services import rules
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    trail: list[dict[str, Any]] = []
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT action, detail, actor, created_at FROM audit_log "
+            "WHERE table_name='brushing_desk' AND row_id=? AND action='target' ORDER BY id ASC",
+            (int(item_id),),
+        ).fetchall()
+    for r in rows:
+        trail.append({"event": "升正", "detail": r["detail"], "actor": r["actor"], "at": r["created_at"]})
+    for c in list_conflicts(item_id):
+        trail.append({
+            "event": "拒绝",
+            "detail": c["reason"],
+            "actor": c["actor"],
+            "at": c["created_at"],
+            "route": c["route"],
+            "submitted_version": c["submitted_version"],
+            "current_version": c["current_version"],
+        })
+    # 时间排序（桥接 audit 与账册两源）。
+    trail.sort(key=lambda e: str(e.get("at") or ""))
+    return {
+        "id": int(item_id),
+        "brush_no": item["brush_no"],
+        "official_target": float(item["target_denier"]),
+        "official_version": int(item["target_version"]),
+        "snapshot_version": rules.snapshot_version(str(item["brush_no"])),
+        "trail": trail,
+    }
+
+
+def target_board() -> list[dict[str, Any]]:
+    """形态面（页面 bundle）：只显示正式目标，停旧值；影子不混入。"""
+    out = []
+    for r in list_items(200):
+        out.append({
+            "id": int(r["id"]),
+            "brush_no": r["brush_no"],
+            "target_denier": float(r["target_denier"]),
+            "target_version": int(r["target_version"]),
+            "kind": "正式",
+            "last_conflict_reason": r.get("last_conflict_reason") or "",
+        })
+    return out
+
+
 def search_keyword(kw: str) -> list[dict[str, Any]]:
     kw = (kw or "").strip()
     rows = list_items(500)
@@ -99,6 +358,7 @@ def page_bundle() -> dict[str, Any]:
         "summary": summarize(),
         "note": "索绪台写口只服务本工序；下游可读须走 reel_gate 联读。",
         "key_field": "brush_no",
+        "target_board": target_board(),
     }
 
 
